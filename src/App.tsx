@@ -28,6 +28,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import {
+  applyBinaryMatrix,
   createFootprintPattern,
   findContactClusters,
   footPatterns,
@@ -35,6 +36,11 @@ import {
   type FootPattern,
   type Sensor,
 } from "./sensorModel";
+import {
+  firebaseConfigured,
+  firebaseConfigurationError,
+  subscribeToLiveMat,
+} from "./firebase";
 
 const MatScene = lazy(() => import("./MatScene"));
 const RoomScene = lazy(() =>
@@ -58,6 +64,8 @@ type ActivityEvent = {
   time: string;
   tone: "cyan" | "green" | "amber";
 };
+
+type ConnectionState = "simulation" | "connecting" | "live" | "error";
 
 type NavigationItem = {
   key: PageKey;
@@ -114,6 +122,14 @@ const pageCopy: Record<PageKey, { title: string; subtitle: string }> = {
 const zoneNames = ["Entry", "North", "Center", "Exit"];
 function isFootPattern(value: string): value is FootPattern {
   return footPatterns.some((pattern) => pattern.value === value);
+}
+
+function formatUptime(milliseconds: number) {
+  const totalSeconds = Math.floor(milliseconds / 1000);
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  return [hours, minutes, seconds].map((part) => String(part).padStart(2, "0")).join(":");
 }
 
 const initialSensors: Sensor[] = Array.from({ length: 60 }, (_, index) => {
@@ -178,12 +194,21 @@ function App() {
   const [sensors, setSensors] = useState(initialSensors);
   const [events, setEvents] = useState<ActivityEvent[]>([]);
   const [simulationRunning, setSimulationRunning] = useState(false);
+  const [connectionState, setConnectionState] = useState<ConnectionState>(
+    firebaseConfigurationError ? "error" : firebaseConfigured ? "connecting" : "simulation",
+  );
+  const [connectionError, setConnectionError] = useState<string | null>(
+    firebaseConfigurationError,
+  );
+  const [hasLiveReading, setHasLiveReading] = useState(false);
+  const [uptimeMs, setUptimeMs] = useState<number | null>(null);
   const [heatmap, setHeatmap] = useState(false);
   const [footPattern, setFootPattern] = useState<FootPattern>("single");
   const [selectedSensor, setSelectedSensor] = useState<Sensor | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [range, setRange] = useState("Live");
   const [threshold, setThreshold] = useState(24);
+  const simulationEnabled = connectionState === "simulation";
 
   const activeSensors = sensors.filter((sensor) => sensor.pressed).length;
   const activeZones = new Set(
@@ -208,7 +233,36 @@ function App() {
   );
 
   useEffect(() => {
-    if (!simulationRunning) return;
+    if (!firebaseConfigured) return;
+
+    setConnectionState("connecting");
+    try {
+      const unsubscribe = subscribeToLiveMat(
+        (reading) => {
+          setSensors((current) => applyBinaryMatrix(current, reading.matrix, timeNow()));
+          setHasLiveReading(true);
+          setUptimeMs(reading.uptime_ms);
+          setConnectionError(null);
+          setConnectionState("live");
+          setSimulationRunning(false);
+        },
+        (error) => {
+          console.error("Firebase live mat subscription failed:", error);
+          setConnectionError(error.message);
+          setConnectionState("error");
+        },
+      );
+      return unsubscribe;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.error("Firebase live mat setup failed:", error);
+      setConnectionError(message);
+      setConnectionState("error");
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!simulationEnabled || !simulationRunning) return;
     const timer = window.setInterval(() => {
       const nextPattern = footPatterns[Math.floor(Math.random() * footPatterns.length)];
       setSensors((current) => {
@@ -222,9 +276,10 @@ function App() {
       );
     }, 2200);
     return () => window.clearInterval(timer);
-  }, [simulationRunning]);
+  }, [simulationEnabled, simulationRunning]);
 
   function runDemoPattern() {
+    if (!simulationEnabled) return;
     setSimulationRunning(false);
     setSensors((current) => createFootprintPattern(current, footPattern, timeNow()));
     const label = footPatterns.find((item) => item.value === footPattern)?.label ?? "Foot";
@@ -237,6 +292,7 @@ function App() {
   }
 
   function clearMat() {
+    if (!simulationEnabled) return;
     setSimulationRunning(false);
     setSensors((current) =>
       current.map((sensor) => ({
@@ -305,9 +361,9 @@ function App() {
             <span className="device-icon"><Cpu size={16} /></span>
             <span className="device-copy">
               <small>CONTROLLER</small>
-              <strong>Not connected</strong>
+              <strong>{connectionState === "live" ? "Connected" : connectionState === "connecting" ? "Connecting" : connectionState === "error" ? "Connection error" : "Simulation"}</strong>
             </span>
-            <span className="status-dot offline" />
+            <span className={`status-dot ${connectionState === "live" ? "online" : connectionState === "connecting" ? "connecting" : "offline"}`} />
           </div>
           <div className="sidebar-foot">
             <span>BUILD 0.1.0</span>
@@ -340,7 +396,9 @@ function App() {
             <strong>{pageInfo.title}</strong>
           </div>
           <div className="topbar-right">
-            <div className="simulation-chip"><span /> SIMULATION</div>
+            <div className={`simulation-chip connection-chip connection-${connectionState}`}>
+              <span />{connectionState === "live" ? "FIREBASE LIVE" : connectionState === "connecting" ? "CONNECTING" : connectionState === "error" ? "DATA ERROR" : "SIMULATION"}
+            </div>
             <span className="topbar-separator" />
             <span className="topbar-time">Updated just now</span>
             <button className="icon-button notification-button" onClick={() => selectPage("alerts")} type="button" aria-label="Notifications">
@@ -362,24 +420,35 @@ function App() {
               <button
                 className={`button ${simulationRunning ? "button-active" : "button-secondary"}`}
                 onClick={() => setSimulationRunning((running) => !running)}
+                disabled={!simulationEnabled}
                 type="button"
               >
                 {simulationRunning ? <Activity size={15} /> : <Sparkles size={15} />}
                 {simulationRunning ? "Pause simulation" : "Run simulation"}
               </button>
-              <button className="button button-primary" onClick={runDemoPattern} type="button">
+              <button className="button button-primary" onClick={runDemoPattern} disabled={!simulationEnabled} type="button">
                 <Footprints size={15} /> Place foot
               </button>
-              <button className="button button-quiet" onClick={clearMat} type="button" title="Clear all sensors">
+              <button className="button button-quiet" onClick={clearMat} disabled={!simulationEnabled} type="button" title="Clear all sensors">
                 <RotateCcw size={15} />
               </button>
             </div>
           </div>
 
-          <div className="simulation-notice">
-            <span className="notice-icon"><Sparkles size={15} /></span>
-            <span><strong>Simulation mode</strong> — these values are virtual and are not readings from physical hardware.</span>
-            <button className="notice-link" onClick={() => selectPage("devices")} type="button">Device setup <ArrowRight size={13} /></button>
+          <div className={`simulation-notice data-notice-${connectionState}`}>
+            <span className="notice-icon">{connectionState === "simulation" ? <Sparkles size={15} /> : <Radio size={15} />}</span>
+            <span>
+              <strong>{connectionState === "live" ? "Live Firebase data" : connectionState === "connecting" ? "Connecting to Firebase" : connectionState === "error" ? "Firebase data unavailable" : "Simulation mode"}</strong>
+              {" — "}
+              {connectionState === "live"
+                ? `${activeSensors} active positions · ESP32 uptime ${formatUptime(uptimeMs ?? 0)}`
+                : connectionState === "connecting"
+                  ? "Waiting for the first reading from occupancy_mat/live."
+                  : connectionState === "error"
+                    ? `${connectionError ?? "Unable to read occupancy_mat/live."} ${hasLiveReading ? "Showing the last valid matrix." : "No live reading has been received yet."}`
+                    : "Values are virtual; configure Firebase environment variables to use live readings."}
+            </span>
+            {connectionState === "simulation" && <button className="notice-link" onClick={() => selectPage("devices")} type="button">Device setup <ArrowRight size={13} /></button>}
           </div>
 
           {page === "overview" && (
@@ -396,6 +465,8 @@ function App() {
               onHeatmapChange={setHeatmap}
               onSensorSelect={setSelectedSensor}
               onViewMat={() => selectPage("live-mat")}
+              connectionState={connectionState}
+              simulationEnabled={simulationEnabled}
             />
           )}
           {page === "live-mat" && (
@@ -408,19 +479,27 @@ function App() {
               onPlaceFoot={runDemoPattern}
               onHeatmapChange={setHeatmap}
               onSensorSelect={setSelectedSensor}
+              connectionState={connectionState}
+              simulationEnabled={simulationEnabled}
             />
           )}
           {page === "analytics" && (
             <AnalyticsPage
               activeSensors={activeSensors}
               activeZones={activeZones}
+              zoneSummaries={zoneSummaries}
               events={events}
               range={range}
               onRangeChange={setRange}
+              connectionState={connectionState}
             />
           )}
           {page === "sensors" && (
-            <SensorsPage sensors={sensors} onSensorClick={setSelectedSensor} />
+            <SensorsPage
+              sensors={sensors}
+              onSensorClick={setSelectedSensor}
+              liveData={connectionState !== "simulation"}
+            />
           )}
           {page === "room" && (
             <RoomPage
@@ -429,12 +508,17 @@ function App() {
               clusters={contactClusters}
               pattern={footPattern}
               onSensorSelect={setSelectedSensor}
+              connectionState={connectionState}
             />
           )}
-          {page === "alerts" && <AlertsPage events={events} onExport={() => exportEvents(events)} />}
-          {page === "devices" && <DevicesPage />}
+          {page === "alerts" && <AlertsPage events={events} onExport={() => exportEvents(events)} connectionState={connectionState} />}
+          {page === "devices" && <DevicesPage connectionState={connectionState} uptimeMs={uptimeMs} />}
           {page === "settings" && (
-            <SettingsPage threshold={threshold} onThresholdChange={setThreshold} />
+            <SettingsPage
+              threshold={threshold}
+              onThresholdChange={setThreshold}
+              connectionState={connectionState}
+            />
           )}
         </div>
         <footer className="app-footer">
@@ -466,26 +550,28 @@ function App() {
             </div>
             <div className={`drawer-state ${selectedSensor.pressed ? "is-active" : ""}`}>
               <span className="state-pulse" />
-              {selectedSensor.pressed ? "Pressure detected" : "No pressure detected"}
+              {connectionState === "simulation"
+                ? selectedSensor.pressed ? "Pressure detected" : "No pressure detected"
+                : selectedSensor.pressed ? "Active position" : "Inactive position"}
             </div>
             <div className="drawer-detail-grid">
               <Detail label="Zone" value={`Zone ${String(selectedSensor.zone).padStart(2, "0")} · ${zoneNames[selectedSensor.zone - 1]}`} />
               <Detail label="Position" value={`Sensor ${String(selectedSensor.number).padStart(2, "0")} / 15`} />
               <Detail label="Grid position" value={`Row ${selectedSensor.gridRow + 1} · Column ${selectedSensor.gridColumn + 1}`} />
-              <Detail label="Raw reading" value={`${selectedSensor.rawValue} ADC`} />
-              <Detail label="Calibrated value" value={`${selectedSensor.calibratedValue} a.u.`} />
-              <Detail label="Pressure intensity" value={`${Math.round(selectedSensor.pressureIntensity * 100)}%`} />
+              <Detail label={connectionState === "simulation" ? "Raw reading" : "Binary state"} value={connectionState === "simulation" ? `${selectedSensor.rawValue} ADC` : String(selectedSensor.rawValue)} />
+              <Detail label="Calibrated value" value={connectionState === "simulation" ? `${selectedSensor.calibratedValue} a.u.` : "Not provided"} />
+              <Detail label={connectionState === "simulation" ? "Pressure intensity" : "Sensor state"} value={connectionState === "simulation" ? `${Math.round(selectedSensor.pressureIntensity * 100)}%` : selectedSensor.pressed ? "Active (1)" : "Inactive (0)"} />
               <Detail label="Last state change" value={selectedSensor.lastChanged ?? "No activity"} />
-              <Detail label="Data source" value="Simulation" />
+              <Detail label="Data source" value={connectionState === "simulation" ? "Simulation" : "Firebase RTDB"} />
             </div>
             <div className="drawer-note">
               <CircleHelp size={15} />
-              <span>Analog readings are illustrative in simulation mode. Connect a controller to view calibrated hardware data.</span>
+              <span>{connectionState === "simulation" ? "Analog readings are illustrative in simulation mode." : "This RTDB feed provides binary 0/1 sensor states; analog pressure and calibrated values are not included."}</span>
             </div>
-            <div className="drawer-note drawer-simulation-note">
+            {connectionState === "simulation" && <div className="drawer-note drawer-simulation-note">
               <Footprints size={15} />
               <span>Use the foot-placement simulator to generate connected pressure patterns. A sensor selection alone does not represent a foot contact.</span>
-            </div>
+            </div>}
           </aside>
         </div>
       )}
@@ -529,6 +615,7 @@ function MatPanel({
   onFootPatternChange,
   onPlaceFoot,
   onSensorSelect,
+  simulationEnabled,
   large = false,
   onViewMat,
 }: {
@@ -540,6 +627,7 @@ function MatPanel({
   onFootPatternChange: (pattern: FootPattern) => void;
   onPlaceFoot: () => void;
   onSensorSelect: (sensor: Sensor) => void;
+  simulationEnabled: boolean;
   large?: boolean;
   onViewMat?: () => void;
 }) {
@@ -557,6 +645,7 @@ function MatPanel({
           <select
             aria-label="Foot placement pattern"
             className="pattern-select"
+            disabled={!simulationEnabled}
             onChange={(event) => {
               const nextPattern = event.target.value;
               if (isFootPattern(nextPattern)) onFootPatternChange(nextPattern);
@@ -567,7 +656,7 @@ function MatPanel({
               <option key={pattern.value} value={pattern.value}>{pattern.label}</option>
             ))}
           </select>
-          <button className="place-foot-button" onClick={onPlaceFoot} type="button">
+          <button className="place-foot-button" onClick={onPlaceFoot} disabled={!simulationEnabled} type="button">
             <Footprints size={12} /> Place
           </button>
           <button
@@ -631,6 +720,8 @@ function OverviewPage({
   onHeatmapChange,
   onSensorSelect,
   onViewMat,
+  connectionState,
+  simulationEnabled,
 }: {
   activeSensors: number;
   activeZones: number;
@@ -644,6 +735,8 @@ function OverviewPage({
   onHeatmapChange: (enabled: boolean) => void;
   onSensorSelect: (sensor: Sensor) => void;
   onViewMat: () => void;
+  connectionState: ConnectionState;
+  simulationEnabled: boolean;
 }) {
   return (
     <>
@@ -651,7 +744,13 @@ function OverviewPage({
         <MetricCard label="Active sensors" value={String(activeSensors).padStart(2, "0")} suffix="/ 60" note={activeSensors ? "Pressure detected" : "No pressure detected"} icon={Radio} tone="cyan" />
         <MetricCard label="Active zones" value={String(activeZones).padStart(2, "0")} suffix="/ 04" note={activeZones ? `${activeZones} zones reporting activity` : "All zones are empty"} icon={Map} tone="violet" />
         <MetricCard label="Possible contacts" value={String(contactClusters.length).padStart(2, "0")} note="Pressure clusters · not a foot count" icon={Footprints} tone="blue" />
-        <MetricCard label="Controller" value="Offline" note="Waiting for hardware integration" icon={Cpu} tone="amber" />
+        <MetricCard
+          label="Controller"
+          value={connectionState === "live" ? "Online" : connectionState === "connecting" ? "Connecting" : connectionState === "error" ? "Error" : "Virtual"}
+          note={connectionState === "live" ? "Firebase RTDB connected" : connectionState === "error" ? "Firebase read failed" : connectionState === "simulation" ? "Simulation mode" : "Waiting for Firebase"}
+          icon={Cpu}
+          tone="amber"
+        />
       </section>
 
       <div className="dashboard-grid">
@@ -665,10 +764,11 @@ function OverviewPage({
           onHeatmapChange={onHeatmapChange}
           onSensorSelect={onSensorSelect}
           onViewMat={onViewMat}
+          simulationEnabled={simulationEnabled}
         />
         <div className="overview-aside">
           <ActivityChart activeSensors={activeSensors} activeZones={activeZones} compact />
-          <DeviceHealthCard />
+          <DeviceHealthCard connectionState={connectionState} />
           <EventsCard events={events.slice(0, 4)} />
         </div>
       </div>
@@ -683,7 +783,7 @@ function OverviewPage({
             <strong>{zone.name}</strong>
             <div className="zone-summary-stats">
               <span><b>{String(zone.pressed).padStart(2, "0")}</b> / 15 sensors</span>
-              <span><Zap size={11} /> {zone.peak || "—"} peak</span>
+              <span><Zap size={11} /> {connectionState === "simulation" ? `${zone.peak || "—"} peak` : "binary states"}</span>
             </div>
             <div className="mini-sensor-track">
               {zone.sensors.map((sensor) => <i className={sensor.pressed ? "track-active" : ""} key={sensor.id} />)}
@@ -704,6 +804,8 @@ function LiveMatPage({
   onPlaceFoot,
   onHeatmapChange,
   onSensorSelect,
+  connectionState,
+  simulationEnabled,
 }: {
   zoneSummaries: ZoneSummary[];
   contactClusters: ContactCluster[];
@@ -713,13 +815,15 @@ function LiveMatPage({
   onPlaceFoot: () => void;
   onHeatmapChange: (enabled: boolean) => void;
   onSensorSelect: (sensor: Sensor) => void;
+  connectionState: ConnectionState;
+  simulationEnabled: boolean;
 }) {
   const active = zoneSummaries.reduce((total, zone) => total + zone.pressed, 0);
   return (
     <>
       <div className="live-toolbar">
-        <div className="live-summary"><span className="live-ring"><span /></span><div><strong>{active} sensor positions active</strong><small>{contactClusters.length} possible pressure clusters · simulation only</small></div></div>
-        <div className="live-toolbar-meta"><span><span className="status-dot offline" /> Controller not connected</span><span className="toolbar-divider" />One mat section · 60 points</div>
+        <div className="live-summary"><span className="live-ring"><span /></span><div><strong>{active} sensor positions active</strong><small>{contactClusters.length} connected sensor clusters · {connectionState === "live" ? "Firebase RTDB" : "simulation"}</small></div></div>
+        <div className="live-toolbar-meta"><span><span className={`status-dot ${connectionState === "live" ? "online" : connectionState === "connecting" ? "connecting" : "offline"}`} /> {connectionState === "live" ? "Firebase connected" : connectionState === "connecting" ? "Connecting" : connectionState === "error" ? "Firebase error" : "Simulation mode"}</span><span className="toolbar-divider" />One mat section · 60 points</div>
       </div>
       <MatPanel
         zoneSummaries={zoneSummaries}
@@ -730,9 +834,10 @@ function LiveMatPage({
         onPlaceFoot={onPlaceFoot}
         onHeatmapChange={onHeatmapChange}
         onSensorSelect={onSensorSelect}
+        simulationEnabled={simulationEnabled}
         large
       />
-      <div className="tip-card"><Sparkles size={16} /><span><strong>Try the simulator:</strong> choose a foot pattern and place it on the mat. Click a glowing point to inspect raw and calibrated demo values. Clusters are illustrative, not validated foot detections.</span></div>
+      {simulationEnabled && <div className="tip-card"><Sparkles size={16} /><span><strong>Try the simulator:</strong> choose a foot pattern and place it on the mat. Click a glowing point to inspect demo values. Clusters are illustrative, not validated foot detections.</span></div>}
     </>
   );
 }
@@ -789,10 +894,15 @@ function ActivityChart({
   );
 }
 
-function DeviceHealthCard() {
+function DeviceHealthCard({ connectionState }: { connectionState: ConnectionState }) {
   const items = [
-    { label: "ESP32 controller", value: "Not connected", icon: Cpu, tone: "warning" },
-    { label: "Wi-Fi signal", value: "No signal", icon: Wifi, tone: "muted" },
+    {
+      label: "Firebase RTDB",
+      value: connectionState === "live" ? "Connected" : connectionState === "connecting" ? "Connecting" : connectionState === "error" ? "Error" : "Not configured",
+      icon: Cpu,
+      tone: connectionState === "live" ? "good" : "warning",
+    },
+    { label: "Wi-Fi signal", value: connectionState === "live" ? "Connected" : "Not reported", icon: Wifi, tone: "muted" },
     { label: "MQTT connection", value: "Not configured", icon: Radio, tone: "muted" },
   ];
   return (
@@ -807,7 +917,7 @@ function DeviceHealthCard() {
           </div>
         ))}
       </div>
-      <div className="health-foot"><span>Waiting for hardware integration</span><ArrowRight size={13} /></div>
+      <div className="health-foot"><span>{connectionState === "live" ? "Receiving live sensor matrix" : connectionState === "simulation" ? "Simulation mode active" : connectionState === "connecting" ? "Waiting for first reading" : "Check Firebase configuration and database rules"}</span><ArrowRight size={13} /></div>
     </section>
   );
 }
@@ -840,9 +950,11 @@ function EventRow({ event }: { event: ActivityEvent }) {
 function SensorsPage({
   sensors,
   onSensorClick,
+  liveData,
 }: {
   sensors: Sensor[];
   onSensorClick: (sensor: Sensor) => void;
+  liveData: boolean;
 }) {
   const [filter, setFilter] = useState("All sensors");
   const shown = sensors.filter((sensor) =>
@@ -862,17 +974,17 @@ function SensorsPage({
       </div>
       <div className="sensor-table-wrap">
         <table className="sensor-table">
-          <thead><tr><th>Sensor ID</th><th>Zone</th><th>Grid position</th><th>State</th><th>Raw</th><th>Calibrated</th><th>Intensity</th><th>Last update</th><th /></tr></thead>
+          <thead><tr><th>Sensor ID</th><th>Zone</th><th>Grid position</th><th>State</th><th>{liveData ? "Binary" : "Raw"}</th><th>Calibrated</th><th>{liveData ? "Activity" : "Intensity"}</th><th>Last update</th><th /></tr></thead>
           <tbody>
             {shown.filter((sensor) => !filter.startsWith("search:") || sensor.id.toLowerCase().includes(filter.slice(7))).map((sensor) => (
               <tr key={sensor.id} onClick={() => onSensorClick(sensor)}>
                 <td><span className="table-sensor-icon"><Radio size={13} /></span><strong>{sensor.id}</strong></td>
                 <td>Zone 0{sensor.zone} <span className="table-muted">· {zoneNames[sensor.zone - 1]}</span></td>
                 <td>R{sensor.gridRow + 1} · C{sensor.gridColumn + 1}</td>
-                <td><span className={`table-state ${sensor.pressed ? "table-state-active" : ""}`}><i />{sensor.pressed ? "Pressed" : "Released"}</span></td>
-                <td className="reading-cell">{sensor.rawValue} ADC</td>
-                <td className="reading-cell">{sensor.calibratedValue} a.u.</td>
-                <td className="reading-cell">{Math.round(sensor.pressureIntensity * 100)}%</td>
+                <td><span className={`table-state ${sensor.pressed ? "table-state-active" : ""}`}><i />{liveData ? sensor.pressed ? "Active" : "Inactive" : sensor.pressed ? "Pressed" : "Released"}</span></td>
+                <td className="reading-cell">{liveData ? sensor.rawValue : `${sensor.rawValue} ADC`}</td>
+                <td className="reading-cell">{liveData ? "—" : `${sensor.calibratedValue} a.u.`}</td>
+                <td className="reading-cell">{liveData ? sensor.pressed ? "Active" : "Inactive" : `${Math.round(sensor.pressureIntensity * 100)}%`}</td>
                 <td className="table-muted">{sensor.lastChanged ?? "No activity"}</td>
                 <td><ArrowRight size={14} className="table-arrow" /></td>
               </tr>
@@ -891,17 +1003,19 @@ function RoomPage({
   clusters,
   pattern,
   onSensorSelect,
+  connectionState,
 }: {
   zoneSummaries: ZoneSummary[];
   sensors: Sensor[];
   clusters: ContactCluster[];
   pattern: FootPattern;
   onSensorSelect: (sensor: Sensor) => void;
+  connectionState: ConnectionState;
 }) {
   return (
     <div className="room-page-grid">
       <section className="panel room-map-panel">
-        <div className="panel-heading"><div><div className="eyebrow"><span className="eyebrow-line" /> SPATIAL OVERVIEW</div><h2>Room 01 · mat section</h2><p className="panel-subtitle">Schematic room model · actual dimensions are not configured</p></div><span className="simulation-chip"><span /> SIMULATION</span></div>
+        <div className="panel-heading"><div><div className="eyebrow"><span className="eyebrow-line" /> SPATIAL OVERVIEW</div><h2>Room 01 · mat section</h2><p className="panel-subtitle">Schematic room model · actual dimensions are not configured</p></div><span className="simulation-chip"><span /> {connectionState === "live" ? "LIVE DATA" : connectionState === "connecting" ? "CONNECTING" : connectionState === "error" ? "DATA ERROR" : "SIMULATION"}</span></div>
         <div className="room-scene-wrap">
           <div className="room-scene-label">ROOM 01 <span>·</span> SMART MAT SECTION</div>
           <Suspense fallback={<div className="mat-scene-loading">Loading 3D room…</div>}>
@@ -928,30 +1042,40 @@ function RoomPage({
 function AnalyticsPage({
   activeSensors,
   activeZones,
+  zoneSummaries,
   events,
   range,
   onRangeChange,
+  connectionState,
 }: {
   activeSensors: number;
   activeZones: number;
+  zoneSummaries: ZoneSummary[];
   events: ActivityEvent[];
   range: string;
   onRangeChange: (range: string) => void;
+  connectionState: ConnectionState;
 }) {
   return (
     <>
       <div className="metrics-grid analytics-metrics">
         <MetricCard label="Activity events" value={events.length} note="During this session" icon={Activity} tone="cyan" />
-        <MetricCard label="Peak active sensors" value={activeSensors} note="Current simulation state" icon={Gauge} tone="violet" />
-        <MetricCard label="Zones with activity" value={`${activeZones} / 4`} note="Current simulation state" icon={Map} tone="blue" />
-        <MetricCard label="Data source" value="Virtual" note="Hardware is not connected" icon={Sparkles} tone="amber" />
+        <MetricCard label="Active sensors" value={activeSensors} note="Current matrix state" icon={Gauge} tone="violet" />
+        <MetricCard label="Zones with activity" value={`${activeZones} / 4`} note="Current matrix state" icon={Map} tone="blue" />
+        <MetricCard
+          label="Data source"
+          value={connectionState === "live" ? "Firebase" : connectionState === "connecting" ? "Connecting" : connectionState === "error" ? "Error" : "Virtual"}
+          note={connectionState === "live" ? "Realtime Database" : connectionState === "simulation" ? "Local simulation" : "Live data unavailable"}
+          icon={connectionState === "live" ? Radio : Sparkles}
+          tone="amber"
+        />
       </div>
       <ActivityChart activeSensors={activeSensors} activeZones={activeZones} range={range} onRangeChange={onRangeChange} />
       <div className="analytics-bottom-grid">
-        <section className="panel analytics-info-card"><div className="eyebrow"><span className="eyebrow-line" /> ZONE COMPARISON</div><h2>Activity by zone</h2><p className="panel-subtitle">Live pressure-detected sensor positions</p>
+        <section className="panel analytics-info-card"><div className="eyebrow"><span className="eyebrow-line" /> ZONE COMPARISON</div><h2>Activity by zone</h2><p className="panel-subtitle">Active sensor positions in the current matrix</p>
           {zoneNames.map((name, index) => {
-            const count = events.filter((event) => event.detail.includes(`Zone ${index + 1}`)).length;
-            return <div className="bar-row" key={name}><span>Zone 0{index + 1}</span><div className="bar-track"><i style={{ width: `${Math.min(100, count * 18)}%` }} /></div><strong>{count}</strong></div>;
+            const count = zoneSummaries[index].pressed;
+            return <div className="bar-row" key={name}><span>Zone 0{index + 1}</span><div className="bar-track"><i style={{ width: `${(count / 15) * 100}%` }} /></div><strong>{count}</strong></div>;
           })}
         </section>
         <section className="panel analytics-info-card"><div className="eyebrow"><span className="eyebrow-line" /> HOW TO READ THIS</div><h2>Pressure events ≠ people</h2><p className="analytics-note">A pressed sensor indicates pressure at a mat position. It does not directly identify or count people. One person may activate several sensors, and one zone may register multiple positions.</p><div className="note-source"><ShieldCheck size={14} /> Estimates require a validated sensor model.</div></section>
@@ -963,46 +1087,55 @@ function AnalyticsPage({
 function AlertsPage({
   events,
   onExport,
+  connectionState,
 }: {
   events: ActivityEvent[];
   onExport: () => void;
+  connectionState: ConnectionState;
 }) {
   return (
     <section className="panel alerts-panel">
-      <div className="panel-heading"><div><div className="eyebrow"><span className="eyebrow-line" /> ACTIVITY LOG</div><h2>Recent events <span className="heading-count">{events.length}</span></h2><p className="panel-subtitle">Events generated by this local simulation.</p></div><button className="filter-button" onClick={onExport} type="button"><Download size={14} /> Export</button></div>
+      <div className="panel-heading"><div><div className="eyebrow"><span className="eyebrow-line" /> ACTIVITY LOG</div><h2>Recent events <span className="heading-count">{events.length}</span></h2><p className="panel-subtitle">{connectionState === "simulation" ? "Events generated by this local simulation." : "Session events; the live feed provides sensor states, not alert records."}</p></div><button className="filter-button" onClick={onExport} type="button"><Download size={14} /> Export</button></div>
       {events.length ? <div className="event-list alerts-list">{events.map((event) => <EventRow event={event} key={event.id} />)}</div> : (
-        <div className="empty-state"><span className="empty-state-icon"><Bell size={19} /></span><h3>No events yet</h3><p>Press a sensor tile or start the simulation to see activity here.</p></div>
+        <div className="empty-state"><span className="empty-state-icon"><Bell size={19} /></span><h3>No events yet</h3><p>{connectionState === "simulation" ? "Press a sensor tile or start the simulation to see activity here." : "The current Firebase feed does not include event history."}</p></div>
       )}
-      <div className="alert-info"><AlertTriangle size={15} /><span>No hardware alerts are available while the controller is disconnected.</span></div>
+      <div className="alert-info"><AlertTriangle size={15} /><span>The occupancy_mat/live path does not include alert records.</span></div>
     </section>
   );
 }
 
-function DevicesPage() {
+function DevicesPage({
+  connectionState,
+  uptimeMs,
+}: {
+  connectionState: ConnectionState;
+  uptimeMs: number | null;
+}) {
+  const live = connectionState === "live";
   return (
     <div className="device-page-grid">
       <section className="panel controller-panel">
         <div className="controller-illustration"><Cpu size={30} /><span className="controller-ring ring-one" /><span className="controller-ring ring-two" /></div>
         <div className="eyebrow"><span className="eyebrow-line" /> DEVICE STATUS</div>
-        <h2>Waiting for hardware integration</h2>
-        <p>Connect an ESP32 controller to receive live mat readings. The dashboard currently runs in simulation mode.</p>
-        <div className="device-state-badge"><span className="status-dot offline" /> NOT CONNECTED</div>
+        <h2>{live ? "Live mat connection" : connectionState === "connecting" ? "Connecting to live mat" : connectionState === "error" ? "Firebase connection error" : "Waiting for live data"}</h2>
+        <p>{live ? "The dashboard is receiving the 6 × 10 binary sensor matrix from Firebase Realtime Database." : connectionState === "simulation" ? "Configure the Firebase environment variables to receive live mat readings. Simulation remains available until then." : connectionState === "connecting" ? "Waiting for the first reading from occupancy_mat/live." : "Check the Firebase configuration, database URL, and Realtime Database read rules."}</p>
+        <div className="device-state-badge"><span className={`status-dot ${live ? "online" : connectionState === "connecting" ? "connecting" : "offline"}`} /> {live ? "CONNECTED" : connectionState === "connecting" ? "CONNECTING" : connectionState === "error" ? "ERROR" : "SIMULATION"}</div>
         <details className="connection-guide">
           <summary><CircleHelp size={15} /> Connection guide <ArrowRight size={14} /></summary>
-          <p>Hardware support requires a device endpoint and matching sensor mapping. This frontend currently runs independently in simulation mode.</p>
+          <p>Live readings are subscribed from the Firebase path <code>occupancy_mat/live</code>. The matrix must contain 6 rows by 10 columns of binary values.</p>
         </details>
       </section>
       <section className="panel device-details-panel">
         <div className="eyebrow"><span className="eyebrow-line" /> CONTROLLER DETAILS</div><h2>ESP32 · MAT-01</h2>
         <div className="device-details">
-          <Detail label="Connection" value="Offline" />
-          <Detail label="Last data received" value="Never" />
-          <Detail label="Network" value="Not configured" />
-          <Detail label="Firmware" value="Not detected" />
+          <Detail label="Connection" value={live ? "Connected" : connectionState === "connecting" ? "Connecting" : connectionState === "error" ? "Error" : "Not configured"} />
+          <Detail label="Last data received" value={live ? "Live updates" : "No live reading"} />
+          <Detail label="Network" value={live ? "Firebase RTDB" : "Not configured"} />
+          <Detail label="ESP32 uptime" value={uptimeMs === null ? "Not available" : formatUptime(uptimeMs)} />
           <Detail label="MQTT status" value="Not configured" />
           <Detail label="Sensor positions" value="60 planned" />
         </div>
-        <div className="device-next-step"><span className="step-number">01</span><span><strong>Start with the frontend</strong><small>Simulation lets you explore all 60 sensor positions before connecting hardware.</small></span><Check size={16} /></div>
+        <div className="device-next-step"><span className="step-number">01</span><span><strong>Live matrix format</strong><small>6 rows × 10 columns · binary values · active_count and uptime are validated.</small></span><Check size={16} /></div>
       </section>
     </div>
   );
@@ -1011,18 +1144,21 @@ function DevicesPage() {
 function SettingsPage({
   threshold,
   onThresholdChange,
+  connectionState,
 }: {
   threshold: number;
   onThresholdChange: (value: number) => void;
+  connectionState: ConnectionState;
 }) {
   const [saved, setSaved] = useState(false);
+  const simulationEnabled = connectionState === "simulation";
   return (
     <div className="settings-layout">
       <section className="panel settings-panel">
         <div className="eyebrow"><span className="eyebrow-line" /> MONITORING</div><h2>Detection preferences</h2><p className="panel-subtitle">Demo preferences are stored for this page session only.</p>
         <label className="setting-row"><span><strong>Pressure threshold</strong><small>Illustrative threshold for simulated sensor values.</small></span><span className="threshold-control"><input aria-label="Pressure threshold" max="100" min="1" onChange={(event) => { setSaved(false); onThresholdChange(Number(event.target.value)); }} type="range" value={threshold} /><b>{threshold}%</b></span></label>
-        <label className="setting-row"><span><strong>Simulation mode</strong><small>Allow manual sensor input and generated activity.</small></span><span className="toggle-switch on"><i /></span></label>
-        <label className="setting-row"><span><strong>Hardware connection</strong><small>ESP32 and MQTT integration are not configured.</small></span><span className="setting-value-off">Not connected</span></label>
+        <label className="setting-row"><span><strong>Simulation fallback</strong><small>Available only when Firebase is not configured.</small></span><span className={`setting-value-off ${simulationEnabled ? "" : "setting-value-on"}`}>{simulationEnabled ? "Available" : "Disabled"}</span></label>
+        <label className="setting-row"><span><strong>Firebase RTDB</strong><small>Connection state for occupancy_mat/live.</small></span><span className="setting-value-off">{connectionState === "live" ? "Connected" : connectionState === "connecting" ? "Connecting" : connectionState === "error" ? "Error" : "Not configured"}</span></label>
         <button className="button button-primary settings-save" onClick={() => setSaved(true)} type="button">{saved ? <Check size={15} /> : <Settings size={15} />}{saved ? "Preferences saved" : "Save preferences"}</button>
       </section>
       <section className="panel settings-panel">

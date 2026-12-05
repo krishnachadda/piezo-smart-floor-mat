@@ -12,6 +12,7 @@ export type Sensor = {
 };
 
 export type FootPattern = "single" | "both" | "rotated" | "partial";
+export type OccupancyMatrix = (0 | 1)[][];
 
 export type ContactCluster = {
   id: string;
@@ -21,6 +22,24 @@ export type ContactCluster = {
   centerColumn: number;
   intensity: number;
 };
+
+export function applyBinaryMatrix(
+  sensors: Sensor[],
+  matrix: OccupancyMatrix,
+  timestamp: string,
+): Sensor[] {
+  return sensors.map((sensor) => {
+    const pressed = matrix[sensor.gridRow][sensor.gridColumn] === 1;
+    return {
+      ...sensor,
+      pressed,
+      rawValue: Number(pressed),
+      calibratedValue: Number(pressed),
+      pressureIntensity: Number(pressed),
+      lastChanged: pressed === sensor.pressed ? sensor.lastChanged : timestamp,
+    };
+  });
+}
 
 export const footPatterns: { value: FootPattern; label: string }[] = [
   { value: "single", label: "Single foot" },

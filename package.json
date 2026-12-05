@@ -9,6 +9,9 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@firebase/app": "^0.13.2",
+    "@firebase/auth": "1.10.8",
+    "@firebase/database": "^1.1.5",
     "@react-three/drei": "^9.122.0",
     "@react-three/fiber": "^8.18.0",
     "lucide-react": "^0.468.0",
